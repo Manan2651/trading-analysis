@@ -660,4 +660,162 @@ pages.charts = async (sym) => {
 function backtestUI(container, getCode) {
   const s = settings();
   container.innerHTML = `<div class="row"><input id="bt-s" value="RELIANCE.NS" size="14" aria-label="Symbol">
-    <select id="bt-i" aria-label="Interval"><option value="1d|5y">Daily, 5y</option><option value="1d|2y">Daily, 2y</option><option value="1wk|10y">Weekly, 10y</option><option value="60m|1y">1 hour, 1y</o
+    <select id="bt-i" aria-label="Interval"><option value="1d|5y">Daily, 5y</option><option value="1d|2y">Daily, 2y</option><option value="1wk|10y">Weekly, 10y</option><option value="60m|1y">1 hour, 1y</option><option value="15m|60d">15 min, 60d</option><option value="5m|30d">5 min, 30d</option></select>
+    <label class="small">Capital ₹<input id="bt-cap" value="100000" size="8"></label><label class="small">Costs %/side<input id="bt-cost" value="${s.costPct}" size="4"></label>
+    <label class="small">Slippage %<input id="bt-slip" value="${s.slipPct}" size="4"></label><label class="small">Stop %<input id="bt-sl" value="0" size="3"></label><label class="small">Target %<input id="bt-tp" value="0" size="3"></label>
+    <button class="primary" id="bt-run">Run backtest</button></div>
+    <p class="small muted">Long-only. Signals are evaluated on each bar's close using only data up to that bar and filled at the next bar's open plus slippage. Costs %/side covers brokerage, STT, exchange fees, GST and stamp duty (≈0.1–0.2% for delivery in India). Stop/target 0 = off; if both hit in one bar the stop is assumed first.</p>
+    <div id="bt-out"></div>`;
+  $('#bt-run', container).onclick = async () => {
+    const out = $('#bt-out', container); out.innerHTML = loading('Fetching history and running…');
+    const [interval, range] = $('#bt-i', container).value.split('|'), sym = $('#bt-s', container).value.trim().toUpperCase();
+    let fn; try { fn = E.compileStrategy(getCode()); } catch (e) { out.innerHTML = `<div class="panel err">Script error: ${esc(e.message)}</div>`; return; }
+    try {
+      const { bars, meta } = await api(`/api/chart?symbol=${encodeURIComponent(sym)}&interval=${interval}&range=${range}`);
+      let barErr = null;
+      const r = E.backtest(bars, (ctx, ta) => { if (barErr) return null; try { return fn(ctx, ta); } catch (e) { barErr = `bar ${ctx.i}: ${e.message}`; return null; } },
+        { capital: +$('#bt-cap', container).value, costPct: +$('#bt-cost', container).value, slipPct: +$('#bt-slip', container).value, stopPct: +$('#bt-sl', container).value, targetPct: +$('#bt-tp', container).value });
+      if (barErr) { out.innerHTML = `<div class="panel err">Runtime error at ${esc(barErr)}</div>`; return; }
+      const S = r.stats;
+      out.innerHTML = `<div class="cards">${[['Total trades', S.totalTrades], ['Winning', S.wins], ['Losing', S.losses], ['Win rate', fmt(S.winRate) + '%'], ['Net P/L', `<span class="${S.netPnl >= 0 ? 'up' : 'down'}">₹${fmt(S.netPnl, 0)} (${fmt(S.netPct)}%)</span>`],
+        ['Max drawdown', fmt(S.maxDrawdownPct) + '%'], ['Profit factor', S.profitFactor === Infinity ? '∞' : fmt(S.profitFactor)], ['Avg win/loss (R:R)', fmt(S.avgRR)], ['Buy & hold', fmt(S.buyHoldPct) + '%']].map(([l, v]) => `<div class="card"><div class="lbl">${l}</div><div class="val">${v}</div></div>`).join('')}</div>
+        <div class="small muted" style="margin-bottom:6px">${esc(meta.longName || sym)} · ${bars.length} bars · ${ist(bars[0].t)} → ${ist(bars.at(-1).t)}</div>
+        <div id="bt-c" class="chart"></div><h3>Equity curve</h3><div id="bt-e" class="chart" style="height:220px"></div>
+        <h3>Trades</h3><div class="panel table-wrap" style="max-height:340px"><table data-sort="trades"><tr><th>Entry</th><th>Exit</th><th>Entry ₹</th><th>Exit ₹</th><th>Qty</th><th>P/L ₹ (after costs)</th><th>Exit reason</th></tr>
+        ${r.trades.map(t => `<tr><td data-v="${t.entryT}">${ist(t.entryT)}</td><td data-v="${t.exitT}">${ist(t.exitT)}</td><td>${fmt(t.entry)}</td><td>${fmt(t.exit)}</td><td>${t.qty}</td><td class="${t.pnl >= 0 ? 'up' : 'down'}">${fmt(t.pnl)}</td><td>${esc(t.why)}</td></tr>`).join('')}</table></div>
+        <p class="small muted">Past performance on historical data does not guarantee future results.</p>`;
+      renderChart($('#bt-c', out), { bars, tz: meta.gmtoffset, markers: r.markers, plots: r.plots });
+      const ec = renderChart($('#bt-e', out), { bars: [], volume: false });
+      ec.chart.removeSeries(ec.main); ec.chart.addSeries(L.AreaSeries, { lineColor: '#2962ff', topColor: '#2962ff55', bottomColor: '#2962ff05' }).setData(r.equity.map(p => ({ time: p.time + meta.gmtoffset, value: p.value })));
+      ec.chart.timeScale().fitContent();
+    } catch (e) { out.innerHTML = fail(e); }
+  };
+}
+
+pages.backtest = () => {
+  const scripts = store.get('scripts', {});
+  app.innerHTML = `<h1>Backtesting</h1><div class="row"><label>Strategy <select id="bt-st">${Object.keys(E.PRESETS).map(k => `<option value="p:${esc(k)}">${esc(k)}</option>`).join('')}${Object.keys(scripts).map(k => `<option value="s:${esc(k)}">My script: ${esc(k)}</option>`).join('')}</select></label>
+    <a href="#/scripts">Write your own →</a></div><pre class="panel small" id="bt-code" style="white-space:pre-wrap;margin:0 0 10px"></pre><div id="bt"></div>`;
+  const code = () => { const v = $('#bt-st').value; return v.startsWith('p:') ? E.PRESETS[v.slice(2)] : store.get('scripts', {})[v.slice(2)]; };
+  const show = () => $('#bt-code').textContent = code();
+  $('#bt-st').onchange = show; show();
+  backtestUI($('#bt'), code);
+};
+
+pages.scripts = () => {
+  app.innerHTML = `<h1>Custom Scripts</h1>
+    <div class="note">Scripts are JavaScript (not Pine Script). The body receives <code>ctx</code> (arrays <code>open high low close volume time</code> and <code>bars</code>, all ending at the current bar; <code>ctx.position</code> 0/1; <code>ctx.plot(name, value)</code> to draw a custom indicator) and <code>ta</code> (${Object.keys(E.ta).join(', ')}). Return <code>'buy'</code>, <code>'sell'</code> or nothing. Scripts run in your browser and are saved in this browser.</div>
+    <div class="row"><select id="sc-list" aria-label="Saved scripts"></select><input id="sc-name" placeholder="Script name" aria-label="Script name"><button id="sc-save" class="primary">Save</button><button id="sc-del">Delete</button>
+      <select id="sc-pre" aria-label="Templates"><option value="">Start from template…</option>${Object.keys(E.PRESETS).map(k => `<option>${esc(k)}</option>`).join('')}</select></div>
+    <div id="sc-ed"></div><h2 style="margin-top:14px">Run on historical chart</h2><div id="sc-bt"></div>`;
+  const ed = window.CodeMirror($('#sc-ed'), { value: E.PRESETS['EMA 9/21 crossover'], mode: 'javascript', theme: isLight() ? 'default' : 'material-darker', lineNumbers: true, indentUnit: 2 });
+  const list = () => { const s = store.get('scripts', {}); $('#sc-list').innerHTML = `<option value="">My scripts (${Object.keys(s).length})</option>` + Object.keys(s).map(k => `<option>${esc(k)}</option>`).join(''); };
+  list();
+  $('#sc-list').onchange = (e) => { const s = store.get('scripts', {}); if (e.target.value) { ed.setValue(s[e.target.value]); $('#sc-name').value = e.target.value; } };
+  $('#sc-pre').onchange = (e) => { if (e.target.value) ed.setValue(E.PRESETS[e.target.value]); e.target.value = ''; };
+  $('#sc-save').onclick = () => {
+    const n = $('#sc-name').value.trim(); if (!n) return toast('Give the script a name');
+    try { E.compileStrategy(ed.getValue()); } catch (e) { return toast('Syntax error: ' + e.message); }
+    const s = store.get('scripts', {}); s[n] = ed.getValue(); store.set('scripts', s); list(); $('#sc-list').value = n; toast('Saved');
+  };
+  $('#sc-del').onclick = () => { const n = $('#sc-list').value; if (!n || !confirm(`Delete “${n}”?`)) return; const s = store.get('scripts', {}); delete s[n]; store.set('scripts', s); list(); $('#sc-name').value = ''; };
+  backtestUI($('#sc-bt'), () => ed.getValue());
+};
+
+pages.watchlist = () => {
+  let wl = store.get('watchlists', { Default: [] }), cur = Object.keys(wl)[0] || 'Default';
+  app.innerHTML = `<h1>Watchlist & Alerts</h1><div class="tabs" id="wl-tabs"></div>
+    <div class="row"><input id="wl-add" placeholder="Add symbol (e.g. INFY.NS, AAPL)" aria-label="Add symbol"><button id="wl-addb">Add</button><button id="wl-new">New list</button><button id="wl-delist">Delete list</button></div>
+    <div class="panel table-wrap" id="wl-t"></div>
+    <h2 style="margin-top:18px">Alerts</h2>
+    <div class="row"><input id="al-s" placeholder="Symbol" size="12" aria-label="Alert symbol"><select id="al-t" aria-label="Alert type"><option value="above">Price above</option><option value="below">Price below</option><option value="zone">Enters zone (low–high)</option><option value="stop">Stop-loss hit</option>
+      <option value="signal:buy">Swing signal turns BUY</option><option value="signal:sell">Swing signal turns SELL</option><option value="crossup">EMA 9/21 bullish cross</option><option value="crossdown">EMA 9/21 bearish cross</option><option value="breakout">20-day high breakout</option><option value="breakdown">20-day low breakdown</option></select>
+      <input id="al-v" placeholder="Price / low" size="8" aria-label="Price"><input id="al-v2" placeholder="High" size="8" aria-label="Zone high"><button id="al-add" class="primary">Add alert</button><button id="al-n">Enable browser notifications</button></div>
+    <div class="grid"><div class="panel table-wrap" id="al-list"></div><div class="panel" id="al-log"></div></div>
+    <p class="small muted">Price alerts check every quote update (~10 s); indicator alerts every 5 min. Alerts run while this app is open in a tab.</p>`;
+  const tabs = () => { $('#wl-tabs').innerHTML = Object.keys(wl).map(k => `<button class="${k === cur ? 'on' : ''}" data-l="${esc(k)}">${esc(k)} (${wl[k].length})</button>`).join(''); };
+  const table = () => {
+    const rows = wl[cur] || [];
+    $('#wl-t').innerHTML = rows.length ? `<table data-sort="wl"><tr><th>Symbol</th><th>Name</th><th>LTP</th><th>Chg %</th><th>Day range</th><th>Volume</th><th>Quote time</th><th>Signal (swing)</th><th></th></tr>${rows.map(s => { const q = lastQuotes[s];
+      return `<tr><td><a href="#/stock/${encodeURIComponent(s)}">${esc(s)}</a></td><td>${esc(q?.name || '…')}</td><td>${fmt(q?.price)}</td><td>${pct(q?.changePct)}</td><td data-v="${rngPos(q)}">${dayRange(q?.dayLow, q?.dayHigh, q?.price)}</td><td data-v="${q?.volume ?? ''}">${big(q?.volume)}</td><td class="small" data-v="${q?.time ?? ''}">${ist(q?.time)}</td><td data-sig="${esc(s)}">${sigCache[s] ? sigTag(sigCache[s]) : '…'}</td><td><button data-rm="${esc(s)}" aria-label="Remove ${esc(s)}">✕</button></td></tr>`; }).join('')}</table>` : '<p class="muted">Empty list. Add symbols above or from any stock page.</p>';
+    applySorts($('#wl-t'));
+  };
+  const sigCache = {};
+  const loadSigs = () => (wl[cur] || []).forEach(s => !sigCache[s] && api(`/api/analyze?symbol=${encodeURIComponent(s)}&mode=swing`).then(r => { sigCache[s] = r.signal || 'n/a'; table(); }).catch(() => { sigCache[s] = 'n/a'; }));
+  const alerts = () => {
+    const al = store.get('alerts', []);
+    $('#al-list').innerHTML = al.length ? `<table><tr><th>Symbol</th><th>Condition</th><th>Status</th><th></th></tr>${al.map(a => `<tr><td>${esc(a.symbol)}</td><td>${esc(alertLabel(a))}</td><td>${a.active ? '<span class="up">Active</span>' : `Fired ${ist(a.firedAt)}`}</td><td><button data-ad="${a.id}" aria-label="Delete alert">✕</button></td></tr>`).join('')}</table>` : '<p class="muted">No alerts.</p>';
+    $('#al-log').innerHTML = `<h2>Alert log</h2>${store.get('alertLog', []).slice(0, 20).map(l => `<div class="small">${ist(l.t)} — ${esc(l.msg)}</div>`).join('') || '<p class="muted">Nothing fired yet.</p>'}`;
+  };
+  const refresh = () => { wl = store.get('watchlists', { Default: [] }); tabs(); table(); loadSigs(); alerts(); };
+  const add = () => { const s = $('#wl-add').value.trim().toUpperCase(); if (!s) return; wl[cur] = [...new Set([...(wl[cur] || []), s])]; store.set('watchlists', wl); $('#wl-add').value = ''; restartStream(); refresh(); };
+  $('#wl-addb').onclick = add; $('#wl-add').onkeydown = (e) => e.key === 'Enter' && add();
+  $('#wl-tabs').onclick = (e) => { if (e.target.dataset.l) { cur = e.target.dataset.l; refresh(); } };
+  $('#wl-new').onclick = () => { const n = prompt('List name:'); if (n && !wl[n]) { wl[n] = []; cur = n; store.set('watchlists', wl); refresh(); } };
+  $('#wl-delist').onclick = () => { if (Object.keys(wl).length > 1 && confirm(`Delete list “${cur}”?`)) { delete wl[cur]; cur = Object.keys(wl)[0]; store.set('watchlists', wl); restartStream(); refresh(); } };
+  $('#wl-t').onclick = (e) => { const s = e.target.dataset.rm; if (s) { wl[cur] = wl[cur].filter(x => x !== s); store.set('watchlists', wl); restartStream(); refresh(); } };
+  $('#al-add').onclick = () => {
+    const [type, dir] = $('#al-t').value.split(':'), symbol = $('#al-s').value.trim().toUpperCase(), value = parseFloat($('#al-v').value), value2 = type === 'signal' ? dir : parseFloat($('#al-v2').value);
+    if (!symbol) return toast('Enter a symbol');
+    if (['above', 'below', 'stop', 'zone'].includes(type) && !(value > 0)) return toast('Enter a price');
+    if (type === 'zone' && !(value2 > value)) return toast('Zone high must be above low');
+    addAlert({ symbol, type, value, value2 }); alerts();
+  };
+  $('#al-list').onclick = (e) => { const id = e.target.dataset.ad; if (id) { store.set('alerts', store.get('alerts', []).filter(a => String(a.id) !== id)); restartStream(); alerts(); } };
+  $('#al-n').onclick = () => 'Notification' in window ? Notification.requestPermission().then(p => toast('Notifications: ' + p)) : toast('Not supported in this browser');
+  watchQuotes([], () => table());
+  refresh(); every(5000, alerts);
+};
+
+pages.risk = () => {
+  app.innerHTML = `<h1>Risk Management Calculator</h1><div class="grid"><div class="panel"><div class="kv">
+    <div><label for="rk-cap">Available capital ₹</label></div><div><input id="rk-cap" value="100000"></div>
+    <div><label for="rk-e">Entry price ₹</label></div><div><input id="rk-e" value="500"></div>
+    <div><label for="rk-s">Stop-loss price ₹</label></div><div><input id="rk-s" value="485"></div>
+    <div><label for="rk-r">Risk per trade %</label></div><div><input id="rk-r" value="1"></div>
+    <div><label for="rk-c">Costs % per side</label></div><div><input id="rk-c" value="${settings().costPct}"></div></div></div>
+    <div class="panel" id="rk-o"></div></div>`;
+  const calc = () => {
+    const [cap, e, s, r, c] = ['cap', 'e', 's', 'r', 'c'].map(k => parseFloat($('#rk-' + k).value));
+    if (![cap, e, s, r].every(x => x > 0) || e === s) { $('#rk-o').innerHTML = '<p class="err">Enter positive numbers; entry and stop must differ.</p>'; return; }
+    const dir = e > s ? 1 : -1, per = Math.abs(e - s), riskAmt = cap * r / 100;
+    const qty = Math.max(0, Math.min(Math.floor(riskAmt / per), Math.floor(cap / e))), capped = Math.floor(riskAmt / per) > Math.floor(cap / e);
+    const fee = (px) => px * qty * (c || 0) / 100, loss = per * qty + fee(e) + fee(s);
+    $('#rk-o').innerHTML = `<h2>${dir === 1 ? 'Long' : 'Short'} position</h2><div class="kv">
+      <div>Recommended position size</div><div><b>${qty} shares</b></div><div>Capital required</div><div>₹${fmt(qty * e)}</div>
+      <div>Risk per share</div><div>₹${fmt(per)}</div><div>Maximum loss (incl. costs)</div><div class="down">₹${fmt(loss)} (${fmt(loss / cap * 100)}% of capital)</div></div>
+      ${capped ? '<p class="note">Size limited by available capital, so actual risk is below your risk %.</p>' : ''}
+      <h3>Targets</h3><table><tr><th>Target</th><th>Price ₹</th><th>R:R</th><th>Potential profit ₹ (after costs)</th></tr>
+      ${[1, 2, 3].map(m => { const t = e + dir * m * per; return `<tr><td>T${m}</td><td>${fmt(t)}</td><td>1:${m}</td><td class="up">${fmt(m * per * qty - fee(e) - fee(t))}</td></tr>`; }).join('')}</table>
+      <p class="small muted">Position size = (capital × risk %) ÷ |entry − stop|, capped by capital ÷ entry. Gaps can cause losses beyond the stop.</p>`;
+  };
+  app.oninput = calc; calc();
+};
+
+pages.settings = () => {
+  const s = settings();
+  app.innerHTML = `<h1>Settings</h1><div class="grid"><div class="panel"><h2>Dashboard panels</h2>
+    ${Object.entries({ indices: 'Indices', breadth: 'Sentiment / breadth', movers: 'Gainers & losers', active: 'Most active', signals: 'Bullish/bearish signals' }).map(([k, l]) => `<div><label><input type="checkbox" data-p="${k}" ${s.panels[k] ? 'checked' : ''}> ${l}</label></div>`).join('')}</div>
+    <div class="panel"><h2>Analysis</h2><label><input type="checkbox" id="se-ai" ${s.ai ? 'checked' : ''}> Show “AI explanation” buttons (needs Anthropic credentials on the server)</label>
+    <h3>Backtest defaults</h3><label>Costs % per side <input id="se-c" value="${s.costPct}" size="5"></label> <label>Slippage % <input id="se-sl" value="${s.slipPct}" size="5"></label></div>
+    <div class="panel"><h2>Data</h2><p class="small">Market data: Yahoo Finance public endpoints via this app's server. Quotes show their own timestamp and exchange delay. Scanner universe: NIFTY 50. Your watchlists, alerts, scripts and layouts are stored in this browser only.</p>
+    <button id="se-x">Export my data</button> <button id="se-clr">Clear all saved data</button></div></div>`;
+  app.onchange = () => {
+    const panels = {}; app.querySelectorAll('[data-p]').forEach(c => panels[c.dataset.p] = c.checked);
+    store.set('settings', { panels, ai: $('#se-ai').checked, costPct: +$('#se-c').value || 0, slipPct: +$('#se-sl').value || 0 }); toast('Saved');
+  };
+  $('#se-x').onclick = () => { const d = {}; for (const k of Object.keys(localStorage)) if (k.startsWith('tt:')) d[k] = localStorage.getItem(k); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' })); a.download = 'trading-terminal-data.json'; a.click(); };
+  $('#se-clr').onclick = () => { if (confirm('Delete all watchlists, alerts, scripts and layouts?')) { Object.keys(localStorage).filter(k => k.startsWith('tt:')).forEach(k => localStorage.removeItem(k)); toast('Cleared'); restartStream(); } };
+};
+
+// ---------- router ----------
+async function route() {
+  disposers.forEach(f => f()); disposers = []; app.onclick = app.oninput = app.onchange = null;
+  const [page, arg] = (location.hash.slice(2) || 'dashboard').split('/');
+  document.querySelectorAll('.side a').forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#/' + page));
+  document.body.classList.remove('nav-open'); $('#search-results').hidden = true;
+  restartStream();
+  try { await (pages[page] || pages.dashboard)(arg); } catch (e) { app.innerHTML = fail(e); }
+}
+addEventListener('hashchange', route);
+route();

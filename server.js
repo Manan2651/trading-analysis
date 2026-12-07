@@ -176,4 +176,75 @@ const routes = {
   },
   async '/api/fundamentals'(q) { return getFundamentals(q.symbol); },
   async '/api/news'(q) {
-    const j = await cached(`n:${q
+    const j = await cached(`n:${q.q}`, 600000, () => yahoo(`https://query2.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q.q)}&quotesCount=0&newsCount=8`));
+    if (j.news?.length) return j.news.map(n => ({ title: n.title, link: n.link, publisher: n.publisher, time: n.providerPublishTime }));
+    return googleNews(q.q); // Yahoo has no news for most NSE names
+  },
+  async '/api/analyze'(q) { return getAnalysis(q.symbol, q.mode || 'swing'); },
+  async '/api/scan'(q) {
+    const mode = q.mode || 'swing', index = q.index || 'nifty50', list = await getIndexList(index);
+    return cached(`scan:${mode}:${index}`, mode === 'intraday' ? (list.length > 60 ? 180000 : 120000) : 600000, async () => {
+      const rows = await pool(list.map(x => x.symbol), 8, s => getAnalysis(s, mode));
+      return { mode, generatedAt: Date.now(), universe: INDEX_NAME[index], rows: rows.sort((a, b) => (b.score ?? -99) - (a.score ?? -99)) };
+    });
+  },
+  async '/api/delivery'(q) { const d = await getDelivery(); return { date: d.date, ...(d.map[q.symbol] || {}) }; },
+  // Index constituents with live quote, bid/ask, day range, EOD delivery % and 1-week momentum (daily bars).
+  async '/api/list'(q) {
+    const index = q.index || 'nifty200', list = await getIndexList(index), syms = list.map(x => x.symbol);
+    const [quotes, deliv, mom] = await Promise.all([getQuotes(syms), getDelivery().catch(() => null),
+      cached(`mom:${index}`, 600000, async () => Object.fromEntries((await pool(syms, 8, async s => [s, weekMomentum((await getBars(s, ...MODE_BARS.swing)).bars)])).filter(Array.isArray)))]);
+    const qm = Object.fromEntries(quotes.map(x => [x.symbol, x]));
+    return { index: INDEX_NAME[index], generatedAt: Date.now(), deliveryDate: deliv?.date ?? null,
+      rows: list.map(x => ({ ...x, ...qm[x.symbol], name: x.name || qm[x.symbol]?.name, industry: x.industry ?? null, ...(deliv?.map[x.symbol] || {}), momentum: mom[x.symbol] ?? null })) };
+  },
+  async '/api/overview'(q) {
+    const index = q.index || 'nifty50', list = await getIndexList(index);
+    const [idx, stocks] = await Promise.all([getQuotes(Object.keys(INDICES)), getQuotes(list.map(x => x.symbol))]);
+    const ok = stocks.filter(s => s.changePct != null), by = (f) => [...ok].sort(f).slice(0, 8);
+    const adv = ok.filter(s => s.changePct > 0).length, dec = ok.filter(s => s.changePct < 0).length;
+    return { universe: INDEX_NAME[index],
+      indices: idx.map(i => ({ ...i, name: INDICES[i.symbol] })), marketState: idx[0]?.marketState, time: idx[0]?.time,
+      gainers: by((a, b) => b.changePct - a.changePct), losers: by((a, b) => a.changePct - b.changePct),
+      active: by((a, b) => b.volume * b.price - a.volume * a.price),
+      breadth: { advances: adv, declines: dec, unchanged: ok.length - adv - dec, sentiment: adv > dec * 1.5 ? 'Bullish' : dec > adv * 1.5 ? 'Bearish' : 'Neutral' },
+    };
+  },
+};
+
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml' };
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://x'), q = Object.fromEntries(url.searchParams);
+  const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' }); res.end(Buffer.isBuffer(body) || typeof body === 'string' ? body : JSON.stringify(body)); };
+  try {
+    if (url.pathname === '/api/stream') { // Server-Sent Events: quote snapshot every 10 s
+      const symbols = (q.symbols || '').split(',').filter(Boolean).slice(0, 100);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+      const tick = async () => { try { if (symbols.length) res.write(`data: ${JSON.stringify(await getQuotes(symbols))}\n\n`); } catch (e) { res.write(`event: error\ndata: ${JSON.stringify(e.message)}\n\n`); } };
+      tick(); const t = setInterval(tick, 10000); res.on('close', () => clearInterval(t)); return;
+    }
+    if (url.pathname === '/api/explain' && req.method === 'POST') {
+      let body = ''; for await (const c of req) { body += c; if (body.length > 100000) return send(413, { error: 'Too large' }); }
+      return send(200, { text: await explain(JSON.parse(body)) });
+    }
+    const route = routes[url.pathname];
+    if (route) {
+      if (q.index && !INDEX_FILES[q.index]) return send(400, { error: 'Invalid index' });
+      for (const k of ['symbol', 'symbols', 'q']) if (k in q && !/^[\w.^&,=\- '()]{1,600}$/.test(q[k])) return send(400, { error: `Invalid ${k}` });
+      if ((url.pathname === '/api/chart' || url.pathname === '/api/analyze' || url.pathname === '/api/fundamentals') && !q.symbol) return send(400, { error: 'symbol required' });
+      return send(200, await route(q));
+    }
+    const file = normalize(join(PUBLIC, url.pathname === '/' ? 'index.html' : url.pathname));
+    if (!file.startsWith(PUBLIC)) return send(403, 'Forbidden', 'text/plain');
+    send(200, await readFile(file), MIME[extname(file)] || 'application/octet-stream');
+  } catch (e) {
+    if (res.headersSent) return res.destroy();
+    send(e.code === 'ENOENT' ? 404 : 502, { error: e.code === 'ENOENT' ? 'Not found' : e.message });
+  }
+});
+// Outlive the browser's idle keep-alive reuse so it never sends on a socket we are closing (that surfaces as "Failed to fetch").
+server.keepAliveTimeout = 65000; server.headersTimeout = 66000;
+server.listen(PORT, () => console.log(`Trading terminal on http://localhost:${PORT}`));
+process.on('unhandledRejection', (e) => console.error('unhandled:', e)); // log, keep serving
+process.on('uncaughtException', (e) => console.error('uncaught:', e));

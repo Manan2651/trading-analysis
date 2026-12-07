@@ -388,3 +388,14 @@ if (st.at(-1) === -1 && st.at(-2) === 1) return 'sell';`,
 if (ctx.close.at(-1) > s.at(-1) && ta.crossover(m.macd, m.signal)) return 'buy';
 if (ta.crossunder(m.macd, m.signal)) return 'sell';`,
 };
+
+// 1-week momentum from daily bars (5 sessions). "good" = up ≥ 2% on the week, above a rising EMA20, RSI ≥ 55 (strength, not a forecast).
+export function weekMomentum(bars) {
+  if (bars.length < 60) return null;
+  const close = bars.map(b => b.c), i = bars.length - 1, c = close[i];
+  const e20 = ema(close, 20)[i], e50 = ema(close, 50)[i], r = rsi(close)[i];
+  const vol5 = bars.slice(-5).reduce((s, b) => s + b.v, 0) / 5, vol20 = bars.slice(-25, -5).reduce((s, b) => s + b.v, 0) / 20;
+  const ret1w = (c / close[i - 5] - 1) * 100;
+  return { ret1w, ret1m: (c / close[i - 21] - 1) * 100, rsi: r, aboveEma20: c > e20, ema20AboveEma50: e20 > e50,
+    volRatio: vol20 ? vol5 / vol20 : null, overbought: r > 75, good: ret1w >= 2 && c > e20 && e20 > e50 && r >= 55 };
+}

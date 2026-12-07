@@ -50,4 +50,12 @@ assert.equal(ia.rr[1], '1:2.0');
 assert.ok(ia.entryZone[0] <= ia.entryZone[1] && ia.entryZone[1] === ia.entry);
 assert.equal(ia.entryAllowed, false, 'last bar ends 15:30, no new entries');
 
+// Weekly momentum: steady uptrend with a +6% final week is "good"; a falling series is not.
+const up = Array.from({ length: 80 }, (_, i) => ({ t: i, o: 100 + i * 0.3, h: 101 + i * 0.3, l: 99 + i * 0.3, c: 100 + i * 0.3 + (i >= 75 ? (i - 74) * 1.2 : 0), v: 1000 }));
+const wm = E.weekMomentum(up);
+close(wm.ret1w, (up[79].c / up[74].c - 1) * 100);
+assert.ok(wm.good && wm.aboveEma20);
+assert.equal(E.weekMomentum(up.map((b, i) => ({ ...b, c: 200 - i }))).good, false);
+assert.equal(E.weekMomentum(up.slice(0, 30)), null);
+
 console.log('engine self-check passed');

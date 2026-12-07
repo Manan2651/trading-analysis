@@ -24,3 +24,9 @@ Intraday uses completed 5-min bars; swing and long-term use daily bars (today's 
 Yahoo Finance endpoints are unofficial and NSE quotes are usually delayed ~15 min. Every quote shows its own timestamp and delay. For production, swap in a licensed real-time feed (e.g. a broker API) in `getBars` / `getQuotes`.
 
 Informational analysis only, not investment advice.
+
+## Additional data sources
+- **NIFTY 50 / NIFTY 200 constituents**: NSE public CSVs (`nsearchives.nseindia.com/content/indices/`), refreshed daily. NIFTY 50 falls back to the built-in list.
+- **Delivery %**: NSE end-of-day bhavcopy (`sec_bhavdata_full_DDMMYYYY.csv`), so it is for the last completed session, not live.
+- **Bid / ask**: Yahoo's top-of-book price, delayed like the other quotes. Sizes and full market depth are not available from free sources.
+- **News**: Yahoo search news; if empty (common for NSE names), Google News RSS search for the last 30 days (a personal-use feed).
