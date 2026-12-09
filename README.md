@@ -21,7 +21,7 @@ Stop = 0.25×ATR beyond the nearest swing pivot if one is close, otherwise 1.5×
 Intraday uses completed 5-min bars; swing and long-term use daily bars (today's bar is still forming during market hours).
 
 ## Data caveats
-Yahoo Finance endpoints are unofficial and NSE quotes are usually delayed ~15 min. Every quote shows its own timestamp and delay. For production, swap in a licensed real-time feed (e.g. a broker API) in `getBars` / `getQuotes`.
+Yahoo Finance endpoints are unofficial and NSE quotes are usually delayed ~15 min. Every quote shows its own timestamp and delay. For real-time NSE prices, set `UPSTOX_ACCESS_TOKEN` (Upstox developer console → Analytics Token) before `npm start`. Quotes, bid/ask and today's intraday bars then come from Upstox: the stream updates every 1 s and quotes show "live". If Upstox fails, the app falls back to Yahoo.
 
 Informational analysis only, not investment advice.
 

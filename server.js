@@ -3,6 +3,7 @@ import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { analyze, entryWindows, weekMomentum } from './public/engine.js';
 
 const PORT = process.env.PORT || 3000;
@@ -72,6 +73,49 @@ async function yahoo(url, needsCrumb) {
   throw new Error('Yahoo auth failed');
 }
 
+// Real-time NSE prices via Upstox (your own account). Set UPSTOX_ACCESS_TOKEN (Upstox developer console: Analytics Token, valid 1 year).
+// Without it, or if Upstox fails, the app keeps Yahoo's ~15-min delayed data.
+const UPSTOX = process.env.UPSTOX_ACCESS_TOKEN;
+const INDEX_KEYS = { '^NSEI': 'NSE_INDEX|Nifty 50', '^NSEBANK': 'NSE_INDEX|Nifty Bank', '^BSESN': 'BSE_INDEX|SENSEX', '^CNXIT': 'NSE_INDEX|Nifty IT',
+  'NIFTY_FIN_SERVICE.NS': 'NSE_INDEX|Nifty Fin Service', '^INDIAVIX': 'NSE_INDEX|India VIX' };
+async function upstoxKeys() {
+  return cached('upx:keys', 86400000, async () => {
+    const r = await fetch('https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz', { signal: TIMEOUT() });
+    if (!r.ok) throw new Error(`Upstox instruments ${r.status}`);
+    const map = { ...INDEX_KEYS };
+    for (const x of JSON.parse(gunzipSync(Buffer.from(await r.arrayBuffer())))) if (x.segment === 'NSE_EQ' && x.instrument_type === 'EQ') map[x.trading_symbol + '.NS'] = x.instrument_key;
+    return map;
+  });
+}
+async function upstox(path) {
+  const r = await fetch(`https://api.upstox.com${path}`, { headers: { Accept: 'application/json', Authorization: `Bearer ${UPSTOX}` }, signal: TIMEOUT() });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || j.status !== 'success') throw new Error(`Upstox ${r.status}: ${j.errors?.[0]?.message || 'request failed'}`);
+  return j.data;
+}
+// Overlay live Upstox prices on Yahoo quote rows (Yahoo still supplies name, 52-week range, market state).
+async function liveQuotes(rows) {
+  const keys = await upstoxKeys(), want = rows.map(r => keys[r.symbol]).filter(Boolean);
+  if (!want.length) return rows;
+  const data = await cached(`upx:q:${want.join(',')}`, 1000, () => upstox(`/v2/market-quote/quotes?instrument_key=${encodeURIComponent(want.join(','))}`));
+  const byKey = Object.fromEntries(Object.values(data).map(q => [q.instrument_token, q]));
+  return rows.map(r => {
+    const q = byKey[keys[r.symbol]]; if (!q?.last_price) return r;
+    const prev = q.last_price - q.net_change;
+    return { ...r, price: q.last_price, change: q.net_change, changePct: prev ? q.net_change / prev * 100 : r.changePct, volume: q.volume || r.volume,
+      open: q.ohlc?.open ?? r.open, dayHigh: q.ohlc?.high ?? r.dayHigh, dayLow: q.ohlc?.low ?? r.dayLow, prevClose: prev,
+      bid: q.depth?.buy?.[0]?.price || null, ask: q.depth?.sell?.[0]?.price || null,
+      time: Math.floor((+q.last_trade_time || Date.parse(q.timestamp)) / 1000) || r.time, delayMin: 0, source: 'Upstox' };
+  });
+}
+// Today's live 1-min candles from Upstox, aggregated to the chart interval (09:15 IST anchor), newest-first in the API.
+async function liveBars(symbol, sec) {
+  const key = (await upstoxKeys())[symbol]; if (!key) return [];
+  const d = await cached(`upx:b:${key}`, 5000, () => upstox(`/v2/historical-candle/intraday/${encodeURIComponent(key)}/1minute`));
+  const bars = (d.candles || []).map(([t, o, h, l, c, v]) => ({ t: Date.parse(t) / 1000, o, h, l, c, v })).reverse();
+  return aggregate(bars, sec, 13500);
+}
+
 const RANGE = { '1m': '5d', '5m': '30d', '15m': '60d', '30m': '60d', '60m': '1y', '1d': '5y', '1wk': '10y', '1mo': 'max' };
 export async function getBars(symbol, interval = '1d', range) {
   const yInt = { '3m': '1m', '4h': '60m', '1h': '60m' }[interval] || interval;
@@ -82,6 +126,11 @@ export async function getBars(symbol, interval = '1d', range) {
   const q = res.indicators.quote[0];
   let bars = (res.timestamp || []).map((t, i) => ({ t, o: q.open[i], h: q.high[i], l: q.low[i], c: q.close[i], v: q.volume[i] ?? 0 })).filter(b => b.c != null && b.o != null)
     .filter((b, i, a) => i === a.length - 1 || b.t < a[i + 1].t); // keep the latest of duplicate timestamps
+  const min = yInt.match(/^(\d+)m$/)?.[1];
+  if (UPSTOX && min) {
+    const live = await liveBars(symbol, min * 60).catch(e => (console.error('upstox bars:', e.message), []));
+    if (live.length) bars = [...bars.filter(b => b.t < live[0].t), ...live]; // replace Yahoo's delayed tail with live bars
+  }
   if (interval === '3m') bars = aggregate(bars, 180);
   if (interval === '4h') bars = aggregate(bars, 14400, 33300); // 4h buckets anchored to 09:15 IST
   return { meta: res.meta, bars };
@@ -97,13 +146,14 @@ function aggregate(bars, sec, offset = 0) {
 
 async function getQuotes(symbols) {
   if (symbols.length > 100) return (await Promise.all(Array.from({ length: Math.ceil(symbols.length / 100) }, (_, i) => getQuotes(symbols.slice(i * 100, i * 100 + 100))))).flat();
-  const j = await cached(`q:${symbols.join(',')}`, 8000, () => yahoo(`https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(symbols.join(','))}`, true));
-  return (j.quoteResponse?.result || []).map(q => ({
+  const j = await cached(`q:${symbols.join(',')}`, UPSTOX ? 60000 : 8000, () => yahoo(`https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(symbols.join(','))}`, true));
+  const rows = (j.quoteResponse?.result || []).map(q => ({
     symbol: q.symbol, name: q.longName || q.shortName || q.symbol, price: q.regularMarketPrice, change: q.regularMarketChange,
     changePct: q.regularMarketChangePercent, volume: q.regularMarketVolume, dayHigh: q.regularMarketDayHigh, dayLow: q.regularMarketDayLow,
     prevClose: q.regularMarketPreviousClose, time: q.regularMarketTime, marketState: q.marketState, currency: q.currency, exchange: q.fullExchangeName,
     delayMin: q.exchangeDataDelayedBy ?? null, open: q.regularMarketOpen, bid: q.bid || null, ask: q.ask || null, high52: q.fiftyTwoWeekHigh, low52: q.fiftyTwoWeekLow,
   }));
+  return UPSTOX ? liveQuotes(rows).catch(e => (console.error('upstox quotes:', e.message), rows)) : rows;
 }
 
 async function getFundamentals(symbol) {
@@ -218,11 +268,11 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x'), q = Object.fromEntries(url.searchParams);
   const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store' }); res.end(Buffer.isBuffer(body) || typeof body === 'string' ? body : JSON.stringify(body)); };
   try {
-    if (url.pathname === '/api/stream') { // Server-Sent Events: quote snapshot every 10 s
+    if (url.pathname === '/api/stream') { // Server-Sent Events: quote snapshot every 1 s with Upstox, else 10 s
       const symbols = (q.symbols || '').split(',').filter(Boolean).slice(0, 100);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
       const tick = async () => { try { if (symbols.length) res.write(`data: ${JSON.stringify(await getQuotes(symbols))}\n\n`); } catch (e) { res.write(`event: error\ndata: ${JSON.stringify(e.message)}\n\n`); } };
-      tick(); const t = setInterval(tick, 10000); res.on('close', () => clearInterval(t)); return;
+      tick(); const t = setInterval(tick, UPSTOX ? 1000 : 10000); res.on('close', () => clearInterval(t)); return;
     }
     if (url.pathname === '/api/explain' && req.method === 'POST') {
       let body = ''; for await (const c of req) { body += c; if (body.length > 100000) return send(413, { error: 'Too large' }); }
@@ -245,6 +295,6 @@ const server = http.createServer(async (req, res) => {
 });
 // Outlive the browser's idle keep-alive reuse so it never sends on a socket we are closing (that surfaces as "Failed to fetch").
 server.keepAliveTimeout = 65000; server.headersTimeout = 66000;
-server.listen(PORT, () => console.log(`Trading terminal on http://localhost:${PORT}`));
+server.listen(PORT, () => console.log(`Trading terminal on http://localhost:${PORT} · prices: ${UPSTOX ? 'Upstox real-time' : 'Yahoo (~15 min delayed); set UPSTOX_ACCESS_TOKEN for live'}`));
 process.on('unhandledRejection', (e) => console.error('unhandled:', e)); // log, keep serving
 process.on('uncaughtException', (e) => console.error('uncaught:', e));
