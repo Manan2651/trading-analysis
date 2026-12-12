@@ -399,3 +399,35 @@ export function weekMomentum(bars) {
   return { ret1w, ret1m: (c / close[i - 21] - 1) * 100, rsi: r, aboveEma20: c > e20, ema20AboveEma50: e20 > e50,
     volRatio: vol20 ? vol5 / vol20 : null, overbought: r > 75, good: ret1w >= 2 && c > e20 && e20 > e50 && r >= 55 };
 }
+
+// Per-bar signal labels with the same technical rules as analyze() (no fundamentals), causal: label[i] uses bars[0..i] only.
+// intraday=true → intraday rule set (VWAP, no 200-SMA), used for minute/hour charts.
+export function signalSeries(bars, intraday) {
+  const C = bars.map(b => b.c), e20 = ema(C, 20), e50 = ema(C, 50), s200 = sma(C, 200), R = rsi(C), M = macd(C), ST = supertrend(bars), AD = adx(bars);
+  const avgV = sma(bars.map(b => b.v), 20), VW = intraday ? vwap(bars) : null;
+  return bars.map((b, i) => {
+    if (i < 59) return null;
+    const c = C[i], r = R[i], h = M.hist[i], hp = M.hist[i - 1], vr = avgV[i] ? b.v / avgV[i] : null;
+    let s = c > e20[i] && e20[i] > e50[i] ? 1 : c < e20[i] && e20[i] < e50[i] ? -1 : 0;
+    if (!intraday && s200[i] != null) s += c > s200[i] ? 1 : -1;
+    s += r >= 55 && r <= 70 ? 1 : r < 30 || r > 70 ? 0 : r <= 45 ? -1 : 0;
+    s += h > 0 && h >= hp ? 1 : h < 0 && h <= hp ? -1 : 0;
+    s += ST.dir[i];
+    if (vr != null && vr >= 1.5) s += c >= b.o ? 1 : -1;
+    if (intraday) s += c > VW[i] ? 1 : -1;
+    const trending = AD.adx[i] >= 20;
+    return { score: s, stop: ST.line[i], signal: s >= 4 && trending ? 'STRONG BUY' : s >= 2 ? 'BUY' : s <= -4 && trending ? 'STRONG SELL' : s <= -2 ? 'SELL' : 'HOLD' };
+  });
+}
+// Chart markers: BUY when the label turns buy-side, SELL when it turns sell-side, alternating.
+// strongOnly: arrows only when the label turns STRONG BUY / STRONG SELL (trend confirmed by ADX), far fewer whipsaws.
+export function signalMarkers(bars, intraday, strongOnly = false) {
+  const S = signalSeries(bars, intraday), re = strongOnly ? [/STRONG BUY/, /STRONG SELL/] : [/BUY/, /SELL/];
+  const side = (x) => !x ? 0 : re[0].test(x.signal) ? 1 : re[1].test(x.signal) ? -1 : 0, out = [];
+  let last = 0; // HOLD in between does not repeat an arrow: BUY → HOLD → BUY draws one BUY
+  for (let i = 60; i < bars.length; i++) {
+    const d = side(S[i]); if (!d || d === last) continue; last = d;
+    out.push({ time: bars[i].t, position: d > 0 ? 'belowBar' : 'aboveBar', shape: d > 0 ? 'arrowUp' : 'arrowDown', color: d > 0 ? '#22b39f' : '#f0605d', text: d > 0 ? 'BUY' : 'SELL' });
+  }
+  return { markers: out, series: S };
+}

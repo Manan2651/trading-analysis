@@ -222,7 +222,9 @@ function renderChart(el, st, keepRange) {
   (st.drawings?.t || []).forEach(([a, b]) => line(0, [a, b].map(x => ({ time: x.time, value: x.value })).sort((x, y) => x.time - y.time), '#f0b90b', { lastValueVisible: false }));
   if (st.markers?.length) L.createSeriesMarkers(main, st.markers.map(m => ({ ...m, time: T(m.time) })).sort((a, b) => a.time - b.time));
   if (st.onClick) chart.subscribeClick(p => { if (p.point && p.time != null) st.onClick({ time: p.time, value: main.coordinateToPrice(p.point.y) }); });
-  range ? chart.timeScale().setVisibleLogicalRange(range) : chart.timeScale().fitContent();
+  if (range) chart.timeScale().setVisibleLogicalRange(range);
+  else if (st.recent && st.bars.length > st.recent) chart.timeScale().setVisibleLogicalRange({ from: st.bars.length - st.recent, to: st.bars.length + 3 });
+  else chart.timeScale().fitContent();
   return { chart, main, update: (b) => main.update(toPt(b)) };
 }
 // ---------- signal card ----------
@@ -465,7 +467,8 @@ pages.stock = async (symbol) => {
   symbol = decodeURIComponent(symbol || 'RELIANCE.NS');
   app.innerHTML = `<div class="row" style="justify-content:space-between"><div><h1 id="st-h" style="margin:0">${esc(symbol)}</h1><div id="st-q" class="muted">${loading('Loading quote…')}</div></div>
     <div class="row"><button id="st-wl">+ Watchlist</button><button id="st-al">Price alert</button><a href="#/charts/${encodeURIComponent(symbol)}">Full chart →</a></div></div>
-    <div class="row"><select id="st-i">${['5m', '15m', '1h', '1d', '1wk'].map(i => `<option ${i === '1d' ? 'selected' : ''}>${i}</option>`).join('')}</select><span class="small muted">EMA20/50 + levels from the selected analysis tab are drawn on the chart.</span></div>
+    <div class="row"><select id="st-i">${['5m', '15m', '1h', '1d', '1wk'].map(i => `<option ${i === '1d' ? 'selected' : ''}>${i}</option>`).join('')}</select>${arrowSel('st-sga')}<span class="small muted">EMA20/50, buy/sell arrows for this timeframe, and levels from the selected analysis tab are drawn on the chart.</span></div>
+    <div class="small" id="st-sg" style="margin:-4px 0 10px"></div>
     <div class="cards" id="st-k">${['Day range', 'Open / Prev close', 'Best bid (buyers)', 'Best ask (sellers)', 'Delivery %', '52-week range'].map((l, i) => `<div class="card"><div class="lbl">${l}</div><div class="val small-val" id="st-k${i}">…</div><div class="muted small" id="st-s${i}"></div></div>`).join('')}</div>
     <div id="st-c" class="chart"></div>
     <div class="tabs" id="st-tabs" style="margin-top:14px"><button data-m="intraday">Intraday</button><button data-m="swing" class="on">Swing</button><button data-m="long">Long-Term</button></div>
@@ -475,7 +478,8 @@ pages.stock = async (symbol) => {
   const drawChart = async () => {
     try {
       const d = await api(`/api/chart?symbol=${encodeURIComponent(symbol)}&interval=${$('#st-i').value}`); bars = d.bars.slice(-600);
-      ch = renderChart($('#st-c'), { bars, tz: d.meta.gmtoffset, indicators: [{ name: 'EMA', params: { period: 20 } }, { name: 'EMA', params: { period: 50 } }],
+      const sg = chartSignals(bars, $('#st-i').value); $('#st-sg').innerHTML = sg.html;
+      ch = renderChart($('#st-c'), { bars, tz: d.meta.gmtoffset, markers: sg.markers, recent: /[mh]$/.test($('#st-i').value) ? 200 : 0, indicators: [{ name: 'EMA', params: { period: 20 } }, { name: 'EMA', params: { period: 50 } }],
         levels: sig && !sig.error ? [{ price: sig.stop, color: '#ef5350', title: 'SL' }, ...sig.targets.map((t, i) => ({ price: t, color: '#26a69a', title: 'T' + (i + 1) })), { price: sig.entry, color: '#2962ff', title: 'Entry' }] : [] });
     } catch (e) { $('#st-c').innerHTML = fail(e); }
   };
@@ -493,7 +497,7 @@ pages.stock = async (symbol) => {
     } catch (e) { $('#st-sig').innerHTML = fail(e); drawChart(); }
   };
   $('#st-tabs').onclick = (e) => { const m = e.target.dataset.m; if (!m) return; mode = m; $('#st-i').value = { intraday: '5m', swing: '1d', long: '1wk' }[m]; [...$('#st-tabs').children].forEach(b => b.classList.toggle('on', b.dataset.m === m)); drawSig(); };
-  $('#st-i').onchange = drawChart;
+  $('#st-i').onchange = drawChart; $('#st-sga').onchange = (e) => { store.set('sigArrows', e.target.value); drawChart(); };
   $('#st-wl').onclick = () => addToWatchlist(symbol);
   $('#st-al').onclick = () => { const v = parseFloat(prompt('Alert when price crosses (₹):')); const q = lastQuotes[symbol]; if (v > 0) addAlert({ symbol, type: q && v < q.price ? 'below' : 'above', value: v }); };
   watchQuotes([symbol], (qs) => {
@@ -582,6 +586,21 @@ function health(f) {
   return pts.length ? pts.join(', ') : 'insufficient data';
 }
 
+// Buy/sell arrows for any chart timeframe; the still-forming candle is skipped so arrows don't repaint.
+const IV_SEC = { '1m': 60, '3m': 180, '5m': 300, '15m': 900, '30m': 1800, '1h': 3600, '4h': 14400 };
+const SIG_ARROWS = { strong: 'Arrows: STRONG only', all: 'Arrows: every BUY/SELL', off: 'Arrows: off' };
+const arrowMode = () => store.get('sigArrows', 'strong');
+const arrowSel = (id) => `<select id="${id}" aria-label="Buy/sell arrows">${Object.entries(SIG_ARROWS).map(([k, v]) => `<option value="${k}" ${k === arrowMode() ? 'selected' : ''}>${v}</option>`).join('')}</select>`;
+function chartSignals(bars, interval) {
+  if (arrowMode() === 'off') return { markers: [], html: '' };
+  const intra = interval in IV_SEC, done = intra && bars.at(-1)?.t + IV_SEC[interval] > Date.now() / 1000 ? bars.slice(0, -1) : bars;
+  if (done.length < 61) return { markers: [], html: '<span class="muted">Not enough bars for signals on this timeframe.</span>' };
+  const { markers, series } = E.signalMarkers(done, intra, arrowMode() === 'strong'), cur = series.at(-1), m = markers.at(-1);
+  return { markers, html: `<b>${esc(interval)} signal:</b> ${sigTag(cur.signal)} score ${cur.score > 0 ? '+' : ''}${cur.score} of ±6
+    ${m ? ` · last ${arrowMode() === 'strong' ? 'STRONG ' : ''}arrow <b class="${m.shape === 'arrowUp' ? 'up' : 'down'}">${m.shape === 'arrowUp' ? 'BUY' : 'SELL'}</b> at ₹${fmt(done.find(b => b.t === m.time).c)}, ${ist(m.time)}` : ''}
+    · trailing stop (Supertrend) ₹${fmt(cur.stop)} · on completed candles; ${intra ? 'intraday rules (EMA20/50, RSI, MACD, Supertrend, volume, VWAP)' : 'swing rules (EMA20/50, 200-SMA, RSI, MACD, Supertrend, volume)'}` };
+}
+
 pages.charts = async (sym) => {
   const saved = store.get('chart:last', null);
   const st = { symbol: sym ? decodeURIComponent(sym) : saved?.symbol || '^NSEI', interval: saved?.interval || '1d', type: saved?.type || 'candles',
@@ -590,11 +609,12 @@ pages.charts = async (sym) => {
     <div class="row"><input id="ch-s" value="${esc(st.symbol)}" size="14" aria-label="Symbol"><button id="ch-go">Load</button>
       <select id="ch-i" aria-label="Timeframe">${[['1m', '1 min'], ['3m', '3 min'], ['5m', '5 min'], ['15m', '15 min'], ['30m', '30 min'], ['1h', '1 hour'], ['4h', '4 hours'], ['1d', 'Daily'], ['1wk', 'Weekly'], ['1mo', 'Monthly']].map(([v, l]) => `<option value="${v}" ${v === st.interval ? 'selected' : ''}>${l}</option>`).join('')}</select>
       <select id="ch-t" aria-label="Chart type"><option value="candles">Candles</option><option value="bar">Bars</option><option value="line">Line</option></select>
+      ${arrowSel('ch-sg')}
       <select id="ch-add" aria-label="Add indicator"><option value="">+ Indicator</option>${Object.keys(IND).map(k => `<option>${k}</option>`).join('')}</select>
       <button id="ch-h" title="Click chart to place">— H-line</button><button id="ch-tl" title="Click two points">╱ Trendline</button><button id="ch-clr">Clear drawings</button>
       <input id="ch-cmp" placeholder="Compare symbol" size="12"><button id="ch-cadd">+ Compare</button>
       <button id="ch-save">Save layout</button><select id="ch-lay"><option value="">Layouts…</option></select><button id="ch-tv">TradingView view</button></div>
-    <div class="chips" id="ch-chips"></div><div class="small muted" id="ch-info" style="margin:6px 0"></div>
+    <div class="chips" id="ch-chips"></div><div class="small muted" id="ch-info" style="margin:6px 0"></div><div class="small" id="ch-sig" style="margin:0 0 8px"></div>
     <div id="ch-c" class="chart" style="height:620px"></div><div id="ch-tvbox" class="chart" style="height:620px" hidden></div>`;
   $('#ch-t').value = st.type;
   const lay = () => { const ls = store.get('layouts', {}); $('#ch-lay').innerHTML = `<option value="">Layouts…</option>${Object.keys(ls).map(k => `<option>${esc(k)}</option>`).join('')}`; };
@@ -608,7 +628,8 @@ pages.charts = async (sym) => {
   };
   const draw = (keep) => {
     if (!bars.length) return;
-    ch = renderChart($('#ch-c'), { bars, tz, type: st.type, indicators: st.indicators, drawings: st.drawings[dkey()] || {}, compare: st.compare, onClick }, keep);
+    const sg = chartSignals(bars, st.interval); $('#ch-sig').innerHTML = sg.html;
+    ch = renderChart($('#ch-c'), { bars, tz, type: st.type, indicators: st.indicators, drawings: st.drawings[dkey()] || {}, compare: st.compare, markers: sg.markers, recent: /[mh]$/.test(st.interval) ? 250 : 0, onClick }, keep);
     chips(); persist();
   };
   const onClick = (pt) => {
@@ -641,6 +662,7 @@ pages.charts = async (sym) => {
   $('#ch-s').onkeydown = (e) => e.key === 'Enter' && $('#ch-go').click();
   $('#ch-i').onchange = (e) => { st.interval = e.target.value; load(); };
   $('#ch-t').onchange = (e) => { st.type = e.target.value; draw(true); };
+  $('#ch-sg').onchange = (e) => { store.set('sigArrows', e.target.value); draw(true); };
   $('#ch-add').onchange = (e) => { if (e.target.value) st.indicators.push({ name: e.target.value, params: {} }); e.target.value = ''; draw(true); };
   $('#ch-chips').onchange = (e) => { const { k, p } = e.target.dataset; if (k != null) { const v = parseFloat(e.target.value); if (isFinite(v) && v > 0) st.indicators[k].params[p] = v; draw(true); } };
   $('#ch-chips').onclick = (e) => { const { rm, rc } = e.target.dataset; if (rm != null) { st.indicators.splice(rm, 1); draw(true); } if (rc != null) { st.compareSyms.splice(rc, 1); st.compare.splice(rc, 1); draw(true); } };
@@ -809,13 +831,16 @@ pages.settings = () => {
 };
 
 // ---------- router ----------
+let navId = 0;
 async function route() {
+  const id = ++navId;
   disposers.forEach(f => f()); disposers = []; app.onclick = app.oninput = app.onchange = null;
   const [page, arg] = (location.hash.slice(2) || 'dashboard').split('/');
   document.querySelectorAll('.side a').forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#/' + page));
   document.body.classList.remove('nav-open'); $('#search-results').hidden = true;
   restartStream();
-  try { await (pages[page] || pages.dashboard)(arg); } catch (e) { app.innerHTML = fail(e); }
+  // A slow page that finishes after the user moved on must not paint its error over the new page.
+  try { await (pages[page] || pages.dashboard)(arg); } catch (e) { if (id === navId) app.innerHTML = fail(e); }
 }
 addEventListener('hashchange', route);
 route();

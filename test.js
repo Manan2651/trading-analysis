@@ -58,4 +58,15 @@ assert.ok(wm.good && wm.aboveEma20);
 assert.equal(E.weekMomentum(up.map((b, i) => ({ ...b, c: 200 - i }))).good, false);
 assert.equal(E.weekMomentum(up.slice(0, 30)), null);
 
+// Per-bar signal series must agree with analyze() on the last bar (both rule sets), and markers only on flips.
+for (const [bs, intra] of [[ib, true], [bars, false]]) {
+  const ser = E.signalSeries(bs, intra), last = ser.at(-1), a = E.analyze(bs, intra ? 'intraday' : 'swing');
+  assert.equal(last.signal, a.signal); assert.equal(last.score, a.score);
+  const sub = E.signalSeries(bs.slice(0, 120), intra); assert.deepEqual(sub[119], ser[119], 'look-ahead in signalSeries');
+}
+const mk = E.signalMarkers(ib, true);
+mk.markers.forEach((m, k) => k && assert.notEqual(m.shape, mk.markers[k - 1].shape, 'consecutive markers must alternate'));
+const strongMk = E.signalMarkers(ib, true, true).markers;
+strongMk.forEach(m => assert.match(E.signalSeries(ib, true)[ib.findIndex(b => b.t === m.time)].signal, /^STRONG/));
+
 console.log('engine self-check passed');

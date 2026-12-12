@@ -58,10 +58,16 @@ async function cached(key, ttlMs, fn) {
 let auth = null; // Yahoo cookie + crumb, needed for quote and quoteSummary
 async function getAuth(force) {
   if (auth && !force) return auth;
-  const r = await fetch('https://fc.yahoo.com', { headers: UA, redirect: 'manual', signal: TIMEOUT() });
-  const cookie = (r.headers.getSetCookie() || []).map(c => c.split(';')[0]).join('; ');
-  const crumb = await (await fetch('https://query2.finance.yahoo.com/v1/test/getcrumb', { headers: { ...UA, Cookie: cookie }, signal: TIMEOUT() })).text();
-  return (auth = { cookie, crumb });
+  // fc.yahoo.com gives no cookie from some cloud hosts; the finance home page is the fallback cookie source.
+  for (const src of ['https://fc.yahoo.com', 'https://finance.yahoo.com/']) {
+    const r = await fetch(src, { headers: UA, redirect: 'manual', signal: TIMEOUT() }).catch(() => null);
+    const cookie = (r?.headers.getSetCookie() || []).map(c => c.split(';')[0]).join('; ');
+    if (!cookie) continue;
+    const c = await fetch('https://query2.finance.yahoo.com/v1/test/getcrumb', { headers: { ...UA, Cookie: cookie }, signal: TIMEOUT() }).catch(() => null);
+    const crumb = c?.ok ? (await c.text()).trim() : '';
+    if (/^[\w./-]{5,30}$/.test(crumb)) return (auth = { cookie, crumb });
+  }
+  throw new Error('Yahoo auth failed (no cookie/crumb from this server)');
 }
 async function yahoo(url, needsCrumb) {
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -75,7 +81,8 @@ async function yahoo(url, needsCrumb) {
 
 // Real-time NSE prices via Upstox (your own account). Set UPSTOX_ACCESS_TOKEN (Upstox developer console: Analytics Token, valid 1 year).
 // Without it, or if Upstox fails, the app keeps Yahoo's ~15-min delayed data.
-const UPSTOX = process.env.UPSTOX_ACCESS_TOKEN;
+const UPSTOX = process.env.UPSTOX_ACCESS_TOKEN?.trim();
+const upxNames = {}; // NSE symbol -> company name, filled with the instrument list
 const INDEX_KEYS = { '^NSEI': 'NSE_INDEX|Nifty 50', '^NSEBANK': 'NSE_INDEX|Nifty Bank', '^BSESN': 'BSE_INDEX|SENSEX', '^CNXIT': 'NSE_INDEX|Nifty IT',
   'NIFTY_FIN_SERVICE.NS': 'NSE_INDEX|Nifty Fin Service', '^INDIAVIX': 'NSE_INDEX|India VIX' };
 async function upstoxKeys() {
@@ -83,7 +90,7 @@ async function upstoxKeys() {
     const r = await fetch('https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz', { signal: TIMEOUT() });
     if (!r.ok) throw new Error(`Upstox instruments ${r.status}`);
     const map = { ...INDEX_KEYS };
-    for (const x of JSON.parse(gunzipSync(Buffer.from(await r.arrayBuffer())))) if (x.segment === 'NSE_EQ' && x.instrument_type === 'EQ') map[x.trading_symbol + '.NS'] = x.instrument_key;
+    for (const x of JSON.parse(gunzipSync(Buffer.from(await r.arrayBuffer())))) if (x.segment === 'NSE_EQ' && x.instrument_type === 'EQ') { map[x.trading_symbol + '.NS'] = x.instrument_key; upxNames[x.trading_symbol + '.NS'] = x.name; }
     return map;
   });
 }
@@ -144,9 +151,17 @@ function aggregate(bars, sec, offset = 0) {
   return out;
 }
 
+let yahooQuoteDownUntil = 0; // when Yahoo quotes fail and Upstox is set, skip Yahoo for 10 min instead of retrying on every tick
 async function getQuotes(symbols) {
   if (symbols.length > 100) return (await Promise.all(Array.from({ length: Math.ceil(symbols.length / 100) }, (_, i) => getQuotes(symbols.slice(i * 100, i * 100 + 100))))).flat();
-  const j = await cached(`q:${symbols.join(',')}`, UPSTOX ? 60000 : 8000, () => yahoo(`https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(symbols.join(','))}`, true));
+  let j;
+  if (UPSTOX && Date.now() < yahooQuoteDownUntil) return upstoxOnlyQuotes(symbols);
+  try { j = await cached(`q:${symbols.join(',')}`, UPSTOX ? 60000 : 8000, () => yahoo(`https://query2.finance.yahoo.com/v7/finance/quote?symbols=${encodeURIComponent(symbols.join(','))}`, true)); }
+  catch (e) {
+    if (!UPSTOX) throw e;
+    console.error('yahoo quotes failed, using Upstox only:', e.message); yahooQuoteDownUntil = Date.now() + 600000;
+    return upstoxOnlyQuotes(symbols);
+  }
   const rows = (j.quoteResponse?.result || []).map(q => ({
     symbol: q.symbol, name: q.longName || q.shortName || q.symbol, price: q.regularMarketPrice, change: q.regularMarketChange,
     changePct: q.regularMarketChangePercent, volume: q.regularMarketVolume, dayHigh: q.regularMarketDayHigh, dayLow: q.regularMarketDayLow,
@@ -154,6 +169,13 @@ async function getQuotes(symbols) {
     delayMin: q.exchangeDataDelayedBy ?? null, open: q.regularMarketOpen, bid: q.bid || null, ask: q.ask || null, high52: q.fiftyTwoWeekHigh, low52: q.fiftyTwoWeekLow,
   }));
   return UPSTOX ? liveQuotes(rows).catch(e => (console.error('upstox quotes:', e.message), rows)) : rows;
+}
+
+// Quotes from Upstox alone (no 52-week range or market state): used when Yahoo's quote API refuses this server.
+async function upstoxOnlyQuotes(symbols) {
+  await upstoxKeys();
+  const rows = await liveQuotes(symbols.map(s => ({ symbol: s, name: INDICES[s] || upxNames[s] || s, currency: 'INR', exchange: 'NSE', changePct: 0 })));
+  return rows.filter(r => r.source === 'Upstox');
 }
 
 async function getFundamentals(symbol) {
